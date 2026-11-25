@@ -512,6 +512,11 @@ test("department labels are TC and FL", () => {
   assert.equal(roster.normalizeDepartment("票捷"), "TC");
   assert.equal(roster.normalizeDepartment("CB"), "TC");
   assert.equal(roster.normalizeDepartment("cb"), "TC");
+  assert.equal(roster.normalizeDepartment("98"), "TC");
+  assert.equal(roster.normalizeDepartment("98Day3"), "TC");
+  assert.equal(roster.normalizeDepartment("甜爆"), "TC");
+  assert.equal(roster.normalizeDepartment("L區"), "TC");
+  assert.equal(roster.normalizeDepartment("後場"), "TC");
   const shift = roster.prepareShift({
     employee_id: "1326902",
     nickname: "Lydia",
@@ -521,6 +526,69 @@ test("department labels are TC and FL", () => {
     hours: "09:00",
   });
   assert.equal(shift.department, "TC");
+});
+
+test("closing subjects stay in TC and same-day trainings match by name", () => {
+  const now = new Date("2026-01-01T00:00:00Z");
+  const days = [
+    {
+      date: "2026-12-01",
+      rows: [
+        {
+          employee_id: "219",
+          nickname: "Peggy",
+          department: "訓練員",
+          start_time: "09:00",
+          end_time: "18:00",
+          training: { role: "trainer", partner: "劉哲廷", department: "CB", day: 1 },
+        },
+        {
+          employee_id: "1326401",
+          nickname: "Max",
+          department: "訓練員",
+          start_time: "09:00",
+          end_time: "18:00",
+          training: { role: "trainer", partner: "Tina", department: "CB", day: 1 },
+        },
+        {
+          employee_id: "1326003",
+          nickname: "Tina",
+          department: "TC",
+          start_time: "09:00",
+          end_time: "18:00",
+          training: { role: "trainee", department: "CB", day: 1 },
+        },
+        {
+          employee_id: "1324711",
+          nickname: "Tyson",
+          department: "甜爆",
+          start_time: "17:00",
+          end_time: "01:00",
+          training: { role: "trainer", partner: "李玉琳", department: "甜爆", day: 1 },
+        },
+        {
+          employee_id: "1324004",
+          nickname: "Bobo",
+          department: "TC",
+          start_time: "17:00",
+          end_time: "01:00",
+          training: { role: "trainer", partner: "李玉琳", department: "L區+後場", day: 1 },
+        },
+      ],
+    },
+  ];
+  const board = roster.formatTodayBoard(days, "2026-12-01", now);
+  assert.match(board, /Peggy T 劉哲廷 TC Day 1/);
+  assert.match(board, /Max T Tina TC Day 1/);
+  const beforeTc = board.split("\nTC\n")[0];
+  const tc = board.split("\nTC\n")[1];
+  assert.doesNotMatch(beforeTc, /Tyson/);
+  assert.match(tc, /17:00–01:00  Bobo、Tyson/);
+  assert.match(board, /備註\nTyson \(T\) 李玉琳 甜爆\nBobo \(T\) 李玉琳 L區\+後場/);
+  assert.doesNotMatch(board, /備註\n甜爆$/);
+  const tina = roster.formatReply(roster.collectSchedule(days, "1326003", now));
+  assert.match(tina, /Max T Tina TC Day 1/);
+  assert.doesNotMatch(tina, /Peggy T Tina/);
 });
 
 test("ticket express and candy bar training stay TC and keep a Chinese name", () => {

@@ -86,17 +86,46 @@ function formatMinutes(total) {
   return `${String(hours).padStart(2, "0")}:${String(minutes).padStart(2, "0")}`;
 }
 
+function closingSubjectNames(value) {
+  const text = String(value || "");
+  return ["甜爆", "L區", "後場"].filter((name) => text.indexOf(name) !== -1);
+}
+
+function isClosingSubject(value) {
+  return closingSubjectNames(value).length > 0;
+}
+
+function closingRemarkText(row) {
+  const training = row && row.training;
+  if (!training || typeof training !== "object") return "";
+  const names = [];
+  closingSubjectNames(training.department).concat(closingSubjectNames(training.partner)).forEach((name) => {
+    if (names.indexOf(name) === -1) names.push(name);
+  });
+  if (!names.length) return "";
+  const trainer = String(row.nickname || "").trim() || "未具名";
+  let partner = String(training.partner || "");
+  names.forEach((name) => { partner = partner.split(name).join(""); });
+  partner = partner.replace(/學/g, "").replace(/[\s+＋、,，]/g, "").trim() || "未具名";
+  return `${trainer} (T) ${partner} ${names.join("+")}`;
+}
+
 function normalizeDepartment(value) {
   const text = String(value || "").replace(/\s+/g, "");
   if (!text) return "";
   const upper = text.toUpperCase();
-  if (upper === "TC" || upper === "CB" || text.indexOf("售票") !== -1 || text.indexOf("票捷") !== -1) return "TC";
+  if (
+    upper === "TC" || upper === "CB" || upper === "98" || /^98(?!\d)/.test(upper)
+    || text.indexOf("售票") !== -1 || text.indexOf("票捷") !== -1
+    || isClosingSubject(text)
+  ) return "TC";
   if (upper === "FL" || upper === "F" || text.indexOf("樓層") !== -1) return "FL";
   return "";
 }
 
 function normalizeTraining(value) {
   if (!value || typeof value !== "object") return null;
+  if (isClosingSubject(value.department) || isClosingSubject(value.partner)) return null;
   const role = value.role === "trainer" || value.role === "trainee" ? value.role : "";
   const department = normalizeDepartment(value.department);
   const day = Number(value.day);
@@ -113,17 +142,27 @@ function linkTraining(days) {
   (days || []).forEach((day) => {
     const trainers = [];
     (day.rows || []).forEach((row) => {
+      const remark = closingRemarkText(row);
       const training = normalizeTraining(row.training);
       if (training) row.training = training;
       else delete row.training;
+      if (remark) {
+        if (!day.notes) day.notes = [];
+        if (!day.notes.some((note) => note && note.text === remark)) {
+          day.notes.push({ kind: "remark", text: remark });
+        }
+      }
       if (training && training.role === "trainer") trainers.push(row);
     });
     (day.rows || []).forEach((row) => {
       const training = row.training;
       if (!training || training.role !== "trainee" || training.partner) return;
-      const match = trainers.find((trainer) => (
+      const same = trainers.filter((trainer) => (
         trainer.training.department === training.department && trainer.training.day === training.day
       ));
+      const nickname = String(row.nickname || "").trim();
+      const named = same.filter((trainer) => trainer.training.partner === nickname);
+      const match = named.length === 1 ? named[0] : (same.length === 1 ? same[0] : null);
       if (match) training.partner = String(match.nickname || "").trim();
     });
   });
@@ -471,7 +510,10 @@ function trainerLines(shifts) {
 }
 
 function remarkLines(notes) {
-  return notes.map((note) => note.text);
+  return notes.map((note) => note.text).filter((text) => {
+    const parts = String(text || "").split(/[+＋、,，]/).map((part) => part.trim()).filter(Boolean);
+    return !(parts.length && parts.every((part) => part === "甜爆" || part === "L區" || part === "後場"));
+  });
 }
 
 function dayNotes(days, todayIso, now) {
