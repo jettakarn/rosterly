@@ -16,6 +16,12 @@ var ASK_ID = "請輸入員工編號來查詢班表。";
 var NEED_BIND = "請先輸入你的員工編號。";
 var MAX_MEDIA_BYTES = 15 * 1024 * 1024;
 var GEMINI_FALLBACKS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"];
+// A script property value holds at most 9 KB; Chinese text is 3 bytes a character.
+var JOB_DAYS_CHUNK = 2000;
+var ROSTER_JOB_TRIES = 3;
+// Start a new page only within this time, so one Gemini call still fits in the 6-minute run.
+var ROSTER_JOB_BUDGET_MS = 2.5 * 60 * 1000;
+var GEMINI_MAX_OUTPUT_TOKENS = 32768;
 
 function doGet() {
   return ContentService.createTextOutput("ambify-bot line bot");
@@ -60,6 +66,7 @@ function authorize() {
   file.setTrashed(true);
   ScriptApp.newTrigger("processRosterQueue").timeBased().after(60000).create();
   ensureRosterQueueTrigger_();
+  ensureWarmCacheTrigger_();
   console.log(`ok model=${config.model}`);
 }
 
@@ -356,6 +363,65 @@ function ensureRosterQueueTrigger_() {
   ScriptApp.newTrigger("processRosterQueue").timeBased().everyMinutes(1).create();
 }
 
+function ensureWarmCacheTrigger_() {
+  deleteMatchingTriggers_("warmRosterCache");
+  // Cache entries live 6 hours; refresh well before that.
+  ScriptApp.newTrigger("warmRosterCache").timeBased().everyHours(3).create();
+}
+
+/**
+ * Time-driven trigger entry, every 3 hours. Trashes rosters that end before the
+ * current month, then reloads the rest into the cache so lookups never wait on Drive.
+ */
+function warmRosterCache() {
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(30000)) return;
+  try {
+    pruneOldRosters_();
+    rosterHistory_().forEach((hash) => {
+      const cached = readRosterCache_(hash);
+      if (cached) writeRosterCache_(hash, JSON.stringify(cached));
+      else loadRosterByHash_(hash);
+    });
+  } catch (error) {
+    console.error(error);
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/**
+ * Moves rosters whose last day is before the first of the current Taipei month to
+ * the Drive trash (recoverable for 30 days) and forgets them. The roster with the
+ * latest last day is always kept, so lookups still have something to show.
+ */
+function pruneOldRosters_() {
+  const history = rosterHistory_();
+  const ranges = rosterRangesFor_(history);
+  const monthStart = monthStartIso_(taipeiToday_());
+  let newest = "";
+  history.forEach((hash) => {
+    if (ranges[hash] && ranges[hash][1] > newest) newest = ranges[hash][1];
+  });
+  const props = PropertiesService.getScriptProperties();
+  const removed = {};
+  history.forEach((hash) => {
+    const range = ranges[hash];
+    if (!range || range[1] >= monthStart || range[1] === newest) return;
+    const file = findRosterFile_(hash);
+    if (file) file.setTrashed(true);
+    clearRosterCache_(hash);
+    props.deleteProperty(rosterIndexKey_(hash));
+    delete ranges[hash];
+    removed[hash] = true;
+    console.log(`trashed roster ${hash} (ends ${range[1]})`);
+  });
+  if (!Object.keys(removed).length) return;
+  props.setProperty("rosterRanges", JSON.stringify(ranges));
+  props.setProperty("rosterHistory", JSON.stringify(history.filter((hash) => !removed[hash])));
+  if (removed[props.getProperty("currentRosterHash")]) props.deleteProperty("currentRosterHash");
+}
+
 /** Time-driven trigger entry. Do not rename. */
 function processRosterQueue() {
   const lock = LockService.getScriptLock();
@@ -379,23 +445,30 @@ function processRosterJob_(jobId) {
   if (!raw) return;
 
   const job = JSON.parse(raw);
+  // Count the attempt before any work. A run that Apps Script stops at its time limit
+  // never reaches catch, so counting afterwards would retry the same page forever.
+  job.tries = (job.tries || 0) + 1;
   let file = null;
   try {
     file = DriveApp.getFileById(job.pdfFileId);
+    if (job.tries > ROSTER_JOB_TRIES) {
+      dropRosterJob_(jobId);
+      pushText_(job.userId, `第 ${(job.page || 0) + 1} 頁試了 ${ROSTER_JOB_TRIES} 次都沒讀完。請再傳一次。`);
+      file.setTrashed(true);
+      return;
+    }
+    keepRosterJob_(jobId, job);
     const bytes = file.getBlob().getBytes();
     const pages = pdfPages_(bytes);
     const now = queryNow_();
     let index = job.page || 0;
-    let days = job.days || [];
+    let days = readJobDays_(jobId, job);
     const started = Date.now();
-    while (index < pages.length && Date.now() - started < 3.5 * 60 * 1000) {
-      keepRosterJob_(jobId, Object.assign({}, job, { page: index, days: days }));
+    while (index < pages.length && Date.now() - started < ROSTER_JOB_BUDGET_MS) {
       pushText_(job.userId, `正在讀第 ${index + 1}/${pages.length} 頁。`);
       const extracted = askGemini_(config_(), pages[index]);
       if (extracted.error) {
-        const tries = (job.tries || 0) + 1;
-        if (geminiRetryable_(extracted.error) && tries < 3) {
-          keepRosterJob_(jobId, Object.assign({}, job, { page: index, days: days, tries: tries }));
+        if (geminiRetryable_(extracted.error) && job.tries < ROSTER_JOB_TRIES) {
           pushText_(job.userId, "這一頁暫時讀不到，約一分鐘後再試。");
           return;
         }
@@ -406,10 +479,7 @@ function processRosterJob_(jobId) {
       }
       days = mergeExtractedDays_(days, extracted.days || [], now);
       index += 1;
-      job.page = index;
-      job.days = days;
-      job.tries = 0;
-      keepRosterJob_(jobId, job);
+      saveJobProgress_(jobId, job, index, days);
     }
     if (index < pages.length) return;
     pushText_(job.userId, "正在整理班表。");
@@ -429,9 +499,8 @@ function processRosterJob_(jobId) {
     file.setTrashed(true);
   } catch (error) {
     console.error(error);
-    const tries = (job.tries || 0) + 1;
-    if (tries < 3) {
-      keepRosterJob_(jobId, Object.assign({}, job, { tries: tries }));
+    if (job.tries < ROSTER_JOB_TRIES) {
+      keepRosterJob_(jobId, job);
       pushText_(job.userId, "讀到一半中斷了，約一分鐘後從這一頁繼續。");
       return;
     }
@@ -448,7 +517,7 @@ function pdfPages_(bytes) {
 }
 
 function geminiRetryable_(error) {
-  return /high demand|逾時|timeout|unavailable|try again/i.test(String(error || ""));
+  return /high demand|逾時|沒寫完|timeout|unavailable|try again/i.test(String(error || ""));
 }
 
 function keepRosterJob_(jobId, job) {
@@ -459,9 +528,55 @@ function keepRosterJob_(jobId, job) {
   props.setProperty("jobQueue", JSON.stringify(queue));
 }
 
+function jobDaysKey_(jobId, page, part) {
+  return `job:${jobId}:p${page}:${part}`;
+}
+
+// Days read so far live in their own chunked properties, one set per finished page.
+function readJobDays_(jobId, job) {
+  if (Array.isArray(job.days)) return job.days; // saved by the older code
+  if (!job.dayParts) return [];
+  const props = PropertiesService.getScriptProperties();
+  let text = "";
+  for (let i = 0; i < job.dayParts; i += 1) {
+    const part = props.getProperty(jobDaysKey_(jobId, job.daysPage, i));
+    if (part == null) throw new Error(`job ${jobId} is missing saved page data`);
+    text += part;
+  }
+  return JSON.parse(text);
+}
+
+// Write the new snapshot first, then point the job at it, then remove the old one,
+// so a run stopped at any moment still leaves a whole snapshot behind.
+function saveJobProgress_(jobId, job, page, days) {
+  const props = PropertiesService.getScriptProperties();
+  const text = JSON.stringify(days);
+  const values = {};
+  let parts = 0;
+  for (let i = 0; i < text.length; i += JOB_DAYS_CHUNK) {
+    values[jobDaysKey_(jobId, page, parts)] = text.slice(i, i + JOB_DAYS_CHUNK);
+    parts += 1;
+  }
+  props.setProperties(values);
+  const oldPage = job.daysPage;
+  const oldParts = job.dayParts || 0;
+  delete job.days;
+  job.page = page;
+  job.daysPage = page;
+  job.dayParts = parts;
+  job.tries = 0;
+  keepRosterJob_(jobId, job);
+  if (oldPage !== page) {
+    for (let i = 0; i < oldParts; i += 1) props.deleteProperty(jobDaysKey_(jobId, oldPage, i));
+  }
+}
+
 function dropRosterJob_(jobId) {
   const props = PropertiesService.getScriptProperties();
   props.deleteProperty(`job:${jobId}`);
+  props.getKeys()
+    .filter((key) => key.indexOf(`job:${jobId}:`) === 0)
+    .forEach((key) => props.deleteProperty(key));
   const queue = JSON.parse(props.getProperty("jobQueue") || "[]").filter((id) => id !== jobId);
   props.setProperty("jobQueue", JSON.stringify(queue));
 }
@@ -552,9 +667,11 @@ function askGeminiModel_(apiKey, model, prompt, media) {
         { inlineData: { mimeType: media.mime, data: Utilities.base64Encode(media.bytes) } },
       ],
     }],
+    // Leave temperature at the default: Gemini 3 models can repeat themselves until the
+    // output limit when it is lowered, which stretched one page past the 6-minute run.
     generationConfig: {
-      temperature: 0,
       responseMimeType: "application/json",
+      maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
     },
   });
 
@@ -578,7 +695,12 @@ function askGeminiModel_(apiKey, model, prompt, media) {
 
   try {
     const body = JSON.parse(raw);
-    const parts = ((((body.candidates || [])[0] || {}).content || {}).parts) || [];
+    const candidate = (body.candidates || [])[0] || {};
+    if (candidate.finishReason === "MAX_TOKENS") {
+      console.error(`Gemini model ${model} hit the output limit.`);
+      return { error: "這一頁 Gemini 回太長，沒寫完。" };
+    }
+    const parts = (candidate.content || {}).parts || [];
     let text = "";
     for (let i = 0; i < parts.length; i += 1) text += parts[i].text || "";
     const parsed = JSON.parse(text.replace(/```json/g, "").replace(/```/g, "").trim() || "{}");
@@ -667,13 +789,79 @@ function findRosterFile_(hash) {
   }
 }
 
+// CacheService values max out at 100KB (bytes), and Chinese text is 3 bytes per
+// character, so keep chunks well under that.
+const ROSTER_CACHE_CHUNK = 30000;
+const ROSTER_CACHE_TTL = 21600;
+
+function rosterCacheKey_(hash) {
+  return `rc:${hash}`;
+}
+
+function readRosterCache_(hash) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = rosterCacheKey_(hash);
+    const count = Number(cache.get(`${key}:n`));
+    if (!count) return null;
+    const keys = [];
+    for (let i = 0; i < count; i += 1) keys.push(`${key}:${i}`);
+    const chunks = cache.getAll(keys);
+    let text = "";
+    for (let i = 0; i < count; i += 1) {
+      const part = chunks[`${key}:${i}`];
+      if (part === undefined || part === null) return null;
+      text += part;
+    }
+    const parsed = JSON.parse(text);
+    return parsed && Array.isArray(parsed.days) ? parsed : null;
+  } catch (error) {
+    console.error(error);
+    return null;
+  }
+}
+
+function writeRosterCache_(hash, content) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = rosterCacheKey_(hash);
+    const values = {};
+    let count = 0;
+    for (let i = 0; i < content.length; i += ROSTER_CACHE_CHUNK) {
+      values[`${key}:${count}`] = content.slice(i, i + ROSTER_CACHE_CHUNK);
+      count += 1;
+    }
+    values[`${key}:n`] = String(count);
+    cache.putAll(values, ROSTER_CACHE_TTL);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
+function clearRosterCache_(hash) {
+  try {
+    const cache = CacheService.getScriptCache();
+    const key = rosterCacheKey_(hash);
+    const count = Number(cache.get(`${key}:n`)) || 0;
+    const keys = [`${key}:n`];
+    for (let i = 0; i < count; i += 1) keys.push(`${key}:${i}`);
+    cache.removeAll(keys);
+  } catch (error) {
+    console.error(error);
+  }
+}
+
 function loadRosterByHash_(hash) {
   if (!hash) return null;
+  const cached = readRosterCache_(hash);
+  if (cached) return cached;
   const file = findRosterFile_(hash);
   if (!file) return null;
   try {
-    const parsed = JSON.parse(file.getBlob().getDataAsString());
+    const text = file.getBlob().getDataAsString();
+    const parsed = JSON.parse(text);
     if (!parsed || !Array.isArray(parsed.days)) return null;
+    writeRosterCache_(hash, text);
     return parsed;
   } catch (error) {
     console.error(error);
@@ -684,33 +872,114 @@ function loadRosterByHash_(hash) {
 function saveRosterByHash_(hash, document) {
   const name = rosterFileName_(hash);
   const content = JSON.stringify(document);
+  clearRosterCache_(hash);
+  setRosterRange_(hash, document);
   const existing = findRosterFile_(hash);
   if (existing) {
     existing.setContent(content);
+    writeRosterCache_(hash, content);
     return existing;
   }
   const file = rosterFolder_().createFile(name, content, MimeType.PLAIN_TEXT);
   PropertiesService.getScriptProperties().setProperty(rosterIndexKey_(hash), file.getId());
+  writeRosterCache_(hash, content);
   return file;
 }
 
-function savedRosterDocuments_() {
+/** Loads saved rosters in upload order. `hashes` limits which ones; default is all. */
+function savedRosterDocuments_(hashes) {
   const documents = [];
-  rosterHistory_().forEach((hash) => {
+  (hashes || rosterHistory_()).forEach((hash) => {
     const roster = loadRosterByHash_(hash);
     if (roster) documents.push(roster);
   });
   return documents;
 }
 
+// Date range [min, max] of each saved roster, kept in one script property so a
+// lookup can skip rosters that cannot matter without reading them from Drive.
+function rosterRanges_() {
+  try {
+    const parsed = JSON.parse(PropertiesService.getScriptProperties().getProperty("rosterRanges") || "{}");
+    return parsed && typeof parsed === "object" ? parsed : {};
+  } catch (error) {
+    console.error(error);
+    return {};
+  }
+}
+
+function dateRangeOfDocument_(document) {
+  const now = queryNow_();
+  let min = "";
+  let max = "";
+  ((document && document.days) || []).forEach((day) => {
+    const date = normalizeDate(day.date, now);
+    if (!date) return;
+    if (!min || date < min) min = date;
+    if (!max || date > max) max = date;
+  });
+  return min ? [min, max] : null;
+}
+
+function setRosterRange_(hash, document) {
+  const range = dateRangeOfDocument_(document);
+  if (!range) return;
+  const ranges = rosterRanges_();
+  ranges[hash] = range;
+  PropertiesService.getScriptProperties().setProperty("rosterRanges", JSON.stringify(ranges));
+}
+
+/** Ranges for every hash in `history`; rosters saved before this index existed are read once. */
+function rosterRangesFor_(history) {
+  const ranges = rosterRanges_();
+  let changed = false;
+  history.forEach((hash) => {
+    if (ranges[hash]) return;
+    const range = dateRangeOfDocument_(loadRosterByHash_(hash));
+    if (!range) return;
+    ranges[hash] = range;
+    changed = true;
+  });
+  if (changed) PropertiesService.getScriptProperties().setProperty("rosterRanges", JSON.stringify(ranges));
+  return ranges;
+}
+
+/**
+ * Hashes a lookup can need: every roster that reaches this week or later, plus
+ * the roster nearest before it (and any roster reaching that one's week), in case
+ * nothing newer was uploaded. A roster with an unknown range is always kept.
+ */
+function lookupRosterHashes_(todayIso) {
+  const history = rosterHistory_();
+  const ranges = rosterRangesFor_(history);
+  const thisWeekStart = weekRange(todayIso).start;
+  let newestPast = "";
+  history.forEach((hash) => {
+    const range = ranges[hash];
+    if (range && range[1] < thisWeekStart && range[1] > newestPast) newestPast = range[1];
+  });
+  const floor = newestPast && newestPast < thisWeekStart ? weekRange(newestPast).start : thisWeekStart;
+  return history.filter((hash) => !ranges[hash] || ranges[hash][1] >= floor);
+}
+
+function monthStartIso_(todayIso) {
+  return `${todayIso.slice(0, 7)}-01`;
+}
+
 function loadMergedRoster_() {
-  const documents = savedRosterDocuments_();
+  const today = taipeiToday_();
+  const history = rosterHistory_();
+  const ranges = rosterRangesFor_(history);
+  const monthStart = monthStartIso_(today);
+  // The leaderboard only counts the current Taipei month.
+  const hashes = history.filter((hash) => !ranges[hash] || ranges[hash][1] >= monthStart);
+  const documents = savedRosterDocuments_(hashes);
   if (!documents.length) return null;
   return { days: mergeRosterDays(documents, queryNow_()) };
 }
 
 function loadLookupRoster_() {
-  const documents = savedRosterDocuments_();
+  const documents = savedRosterDocuments_(lookupRosterHashes_(taipeiToday_()));
   if (!documents.length) return null;
   const days = lookupRosterDays(documents, taipeiToday_(), queryNow_());
   if (!days.length) return null;
