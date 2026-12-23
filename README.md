@@ -75,7 +75,7 @@ The dropped shift's start time sets its type: 09:00–10:59 morning, 11:00–14:
 | `LINE_CHANNEL_ACCESS_TOKEN` | The long-lived LINE token |
 | `LINE_CHANNEL_SECRET` | The LINE channel secret |
 | `GEMINI_API_KEY` | The AI Studio key |
-| `GEMINI_MODEL` | Optional. Default `gemini-3.8-flash` |
+| `GEMINI_MODEL` | Optional. Default `gemini-helium` |
 | `ADMIN_LINE_USER_ID` | The admin's LINE userId. Until this is set, any message replies with your userId |
 | `ROSTER_FOLDER_ID` | Drive folder ID from the folder URL, the part after `folders/` |
 
@@ -116,7 +116,7 @@ Set the bottom menu in the LINE console. The buttons send the text `今天`, `�
 Script properties are the configuration.
 
 - **LINE token and secret** come from the Messaging API channel. Use the long-lived token.
-- **Gemini key** comes from AI Studio. Leave **model** empty to use `gemini-3.8-flash`.
+- **Gemini key** comes from AI Studio. Leave **model** empty to use `gemini-helium`.
 - **Admin** is one LINE userId. Leave it empty, send the bot any message, and paste the userId from the reply.
 - **Roster folder** is a Drive folder ID. Roster JSON and upload PDFs are created there. A roster already saved elsewhere moves into this folder the next time it is opened.
 - **Webhook** is the web app `/exec` URL. Use webhook stays on. Auto-reply and the add-friend greeting stay off.

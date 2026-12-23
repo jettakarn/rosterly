@@ -75,7 +75,7 @@ Webhook 跑在 Apps Script 上。回覆留在聊天裡。班表會經過 LINE、
 | `LINE_CHANNEL_ACCESS_TOKEN` | LINE 的長期 token |
 | `LINE_CHANNEL_SECRET` | LINE channel secret |
 | `GEMINI_API_KEY` | AI Studio 的 key |
-| `GEMINI_MODEL` | 可省略。預設 `gemini-3.8-flash` |
+| `GEMINI_MODEL` | 可省略。預設 `gemini-helium` |
 | `ADMIN_LINE_USER_ID` | 管理員的 LINE userId。還沒填時，傳任何訊息都會回你的 userId |
 | `ROSTER_FOLDER_ID` | 雲端硬碟資料夾 ID，資料夾網址裡 `folders/` 後面那一串 |
 
@@ -116,7 +116,7 @@ Webhook 跑在 Apps Script 上。回覆留在聊天裡。班表會經過 LINE、
 指令碼屬性就是設定。
 
 - **LINE token 和 secret** 來自 Messaging API channel。用長期 token。
-- **Gemini key** 來自 AI Studio。**模型**留空就用 `gemini-3.8-flash`。
+- **Gemini key** 來自 AI Studio。**模型**留空就用 `gemini-helium`。
 - **管理員**是一個 LINE userId。先留空，傳任何訊息給機器人，再把回覆裡的 userId 貼進來。
 - **班表資料夾**是雲端硬碟資料夾 ID。班表 JSON 和上傳的 PDF 會建在這裡。已經存在別處的班表，下次被讀到時會移進這個資料夾。
 - **Webhook** 是網頁應用程式的 `/exec` 網址。Use webhook 保持開啟。自動回覆和加入好友的招呼保持關閉。

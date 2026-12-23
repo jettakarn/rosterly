@@ -6,7 +6,7 @@
  *   LINE_CHANNEL_ACCESS_TOKEN
  *   LINE_CHANNEL_SECRET
  *   GEMINI_API_KEY
- *   GEMINI_MODEL         (optional, default gemini-3.8-flash)
+ *   GEMINI_MODEL         (optional, default gemini-helium)
  *   ADMIN_LINE_USER_ID   (only this LINE user can upload a roster PDF)
  *   ROSTER_FOLDER_ID     (Drive folder for roster JSON and upload PDFs)
  */
@@ -15,13 +15,16 @@ var NOT_UPDATED = "班表尚未更新。";
 var ASK_ID = "請輸入員工編號來查詢班表。";
 var NEED_BIND = "請先輸入你的員工編號。";
 var MAX_MEDIA_BYTES = 15 * 1024 * 1024;
-var GEMINI_FALLBACKS = ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"];
+// Tried in order. The next model is used when one is unavailable or out of quota.
+var GEMINI_FALLBACKS = ["gemini-helium", "gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.6-flash"];
+var GEMINI_QUOTA_ERROR = "Gemini 免費額度用完了，明天再試。";
 // A script property value holds at most 9 KB; Chinese text is 3 bytes a character.
 var JOB_DAYS_CHUNK = 2000;
 var ROSTER_JOB_TRIES = 3;
 // Start a new page only within this time, so one Gemini call still fits in the 6-minute run.
 var ROSTER_JOB_BUDGET_MS = 2.5 * 60 * 1000;
-var GEMINI_MAX_OUTPUT_TOKENS = 32768;
+// Thinking tokens count toward this limit; 65536 is the most one request may ask for.
+var GEMINI_MAX_OUTPUT_TOKENS = 65536;
 
 function doGet() {
   return ContentService.createTextOutput("ambify-bot line bot");
@@ -650,7 +653,8 @@ function askGemini_(config, media) {
     }
     lastError = result.error || lastError;
     console.error(`Gemini model ${models[i]}: ${lastError}`);
-    if (!/不開放|找不到模型|not found|not supported|no longer available|new users/i.test(lastError)) {
+    const unavailable = /不開放|找不到模型|not found|not supported|no longer available|new users/i.test(lastError);
+    if (!unavailable && lastError !== GEMINI_QUOTA_ERROR) {
       return { error: lastError };
     }
   }
@@ -667,8 +671,8 @@ function askGeminiModel_(apiKey, model, prompt, media) {
         { inlineData: { mimeType: media.mime, data: Utilities.base64Encode(media.bytes) } },
       ],
     }],
-    // Leave temperature at the default: Gemini 3 models can repeat themselves until the
-    // output limit when it is lowered, which stretched one page past the 6-minute run.
+    // Send no temperature, top_p or top_k: Gemini Helium ignores or rejects them, and Gemini 3
+    // models can repeat themselves until the output limit when temperature is lowered.
     generationConfig: {
       responseMimeType: "application/json",
       maxOutputTokens: GEMINI_MAX_OUTPUT_TOKENS,
@@ -723,9 +727,13 @@ function geminiError_(raw, model) {
     const body = JSON.parse(raw);
     const message = (body.error && body.error.message) || raw;
     if (/not found|not supported|no longer available|new users/i.test(message)) {
-      return `模型 ${model} 不開放給新帳號。可把 GEMINI_MODEL 設成 gemini-3.8-flash。`;
+      return `模型 ${model} 不開放給新帳號。可把 GEMINI_MODEL 設成 gemini-helium。`;
     }
-    if (/quota|rate|resource exhausted/i.test(message)) return "Gemini 免費額度用完了，明天再試。";
+    const status = body.error && body.error.status;
+    const code = body.error && body.error.code;
+    if (code === 429 || status === "RESOURCE_EXHAUSTED" || /quota|rate.?limit|exhausted/i.test(message)) {
+      return GEMINI_QUOTA_ERROR;
+    }
     if (/inline|too large|payload|size/i.test(message)) return "檔案對 Gemini 太大。請壓縮 PDF 後再傳。";
     return `Gemini：${String(message).slice(0, 180)}`;
   } catch (error) {
@@ -1104,7 +1112,7 @@ function config_() {
     lineToken: (props.getProperty("LINE_CHANNEL_ACCESS_TOKEN") || "").trim(),
     lineSecret: (props.getProperty("LINE_CHANNEL_SECRET") || "").trim(),
     geminiKey: (props.getProperty("GEMINI_API_KEY") || "").trim(),
-    model: (props.getProperty("GEMINI_MODEL") || "gemini-3.8-flash").trim(),
+    model: (props.getProperty("GEMINI_MODEL") || "gemini-helium").trim(),
     adminId: (props.getProperty("ADMIN_LINE_USER_ID") || "").trim(),
   };
 }
